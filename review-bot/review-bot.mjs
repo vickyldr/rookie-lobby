@@ -1,8 +1,10 @@
 // 审稿/翻译机器人（长连接）。和答疑bot(server.js)完全独立，用另一个飞书应用。
 //   @它发【视频】 → 下载→抽音频(ffmpeg)→whisper转写(带时间戳)→Claude翻中文 → 回"[0:00–0:05] …"
+//             → 顺带切几段音频送 ACRCloud 识别背景音乐，命中已知版权曲目会额外提醒
 //   @它发【文字】(粗略修改意见) → 回一段可直接发给红人的润色文字
 //
 // 需要：① 一个新的飞书自建应用(给它当身份)  ② VPS 装 ffmpeg  ③ 中转开通 whisper-1
+//      ④（可选）ACRCloud 账号，用于音乐版权识别
 // 跑法：cd review-bot && npm install && cp .env.example .env（填好）&& pm2 start review-bot.mjs --name review-bot
 import "dotenv/config";
 import * as Lark from "@larksuiteoapi/node-sdk";
@@ -10,6 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import http from "node:http";
 import path from "node:path";
+import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 
 const {
@@ -54,6 +57,11 @@ const PRODUCT_INFO =
 const POLISH_ON = String(process.env.FEEDBACK_POLISH ?? "on").toLowerCase() !== "off";
 // 是否开启"AI 自动审稿清单"（翻译后再发一条清单）。.env 里设 REVIEW_CHECKLIST=off 可关掉，只发翻译。
 const CHECKLIST_ON = String(process.env.REVIEW_CHECKLIST ?? "on").toLowerCase() !== "off";
+// ACRCloud 音乐识别凭证：填了三项才可能开启；.env 里设 MUSIC_COPYRIGHT_CHECK=off 可强制关掉。
+const { ACRCLOUD_HOST = "", ACRCLOUD_ACCESS_KEY = "", ACRCLOUD_ACCESS_SECRET = "" } = process.env;
+const MUSIC_CHECK_ON =
+  !!(ACRCLOUD_HOST && ACRCLOUD_ACCESS_KEY && ACRCLOUD_ACCESS_SECRET) &&
+  String(process.env.MUSIC_COPYRIGHT_CHECK ?? "on").toLowerCase() !== "off";
 const domain = FEISHU_DOMAIN === "lark" ? Lark.Domain.Lark : Lark.Domain.Feishu;
 const client = new Lark.Client({ appId: FEISHU_APP_ID, appSecret: FEISHU_APP_SECRET, domain });
 const wsClient = new Lark.WSClient({ appId: FEISHU_APP_ID, appSecret: FEISHU_APP_SECRET, domain });
@@ -284,6 +292,92 @@ async function transcribe(audioPath) {
 }
 
 const fmt = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+
+// ---- ACRCloud 音乐版权识别 ----
+// 红人视频常见做法是拿热门/冷门商业音乐当 BGM，光靠 LLM"听"是听不出版权归属的，
+// 得靠专门的音频指纹库（ACRCloud 签了全球各国厂牌，热门/冷门、各国音乐覆盖都比开源方案强）。
+// 从已抽好的整段音频里切几个 15s 窗口分别送去识别，命中即视为"已知版权曲目"。
+
+// ffmpeg 从整段音频里切一段（-ss 起点 -t 时长），切出来单独送 ACRCloud 识别
+function cutAudioChunk(audioPath, startSec, durSec, outPath) {
+  return new Promise((resolve, reject) => {
+    const p = spawn("ffmpeg", ["-y", "-ss", String(startSec), "-t", String(durSec), "-i", audioPath, outPath]);
+    let err = "";
+    p.stderr.on("data", (d) => (err += d));
+    p.on("error", (e) => reject(new Error("ffmpeg 切片失败? " + e.message)));
+    p.on("close", (code) => (code === 0 ? resolve() : reject(new Error("切片失败: " + err.slice(-160)))));
+  });
+}
+
+// 调 ACRCloud /v1/identify 识别一段音频，命中返回曲目信息数组，没命中（code 1001）返回 []
+async function acrIdentify(sampleBuffer) {
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const stringToSign = ["POST", "/v1/identify", ACRCLOUD_ACCESS_KEY, "audio", "1", timestamp].join("\n");
+  const signature = crypto.createHmac("sha1", ACRCLOUD_ACCESS_SECRET).update(stringToSign).digest("base64");
+  const fd = new FormData();
+  fd.append("sample", new Blob([sampleBuffer]), "sample.wav");
+  fd.append("sample_bytes", String(sampleBuffer.length));
+  fd.append("access_key", ACRCLOUD_ACCESS_KEY);
+  fd.append("data_type", "audio");
+  fd.append("signature_version", "1");
+  fd.append("signature", signature);
+  fd.append("timestamp", timestamp);
+  const res = await fetch(`https://${ACRCLOUD_HOST}/v1/identify`, { method: "POST", body: fd });
+  if (!res.ok) {
+    const body = (await res.text()).slice(0, 160);
+    if (res.status === 429) throw new RateLimitError(`ACRCloud限流 429: ${body}`);
+    throw new Error(`ACRCloud ${res.status}: ${body}`);
+  }
+  const j = await res.json();
+  if (j?.status?.code !== 0) return []; // 1001=没识别到，属正常，别当错误
+  return (j?.metadata?.music || []).map((m) => ({
+    title: m.title || "?",
+    artists: (m.artists || []).map((a) => a.name).join("/") || "未知歌手",
+    label: m.label || "",
+  }));
+}
+
+// 从整段音频里切几个窗口分别识别（红人视频一般较短，配乐可能只在某一段出现），去重后返回命中列表
+async function checkMusicCopyright(audioPath, durationSec) {
+  const WINDOW = 15; // 每段截多少秒送去识别（ACRCloud 建议 10~20s）
+  const STEP = 20; // 窗口间隔
+  const MAX_WINDOWS = 4; // 最多切几段，控制调用量/耗时
+  const dur = durationSec > 0 ? durationSec : WINDOW;
+  const starts = [];
+  for (let t = 0; t < dur && starts.length < MAX_WINDOWS; t += STEP) starts.push(t);
+  if (!starts.length) starts.push(0);
+
+  const hits = [];
+  const seenKey = new Set();
+  for (const start of starts) {
+    const chunkPath = path.join(os.tmpdir(), `acr_${Date.now()}_${start}.wav`);
+    try {
+      await cutAudioChunk(audioPath, start, WINDOW, chunkPath);
+      const buf = fs.readFileSync(chunkPath);
+      if (buf.length < 2000) continue; // 太短切不出有效片段，跳过
+      const matches = await withRetry(() => acrIdentify(buf), { label: "ACRCloud", tries: 2, baseMs: 3000 });
+      for (const m of matches) {
+        const key = `${m.title}|${m.artists}`;
+        if (seenKey.has(key)) continue;
+        seenKey.add(key);
+        hits.push({ ...m, at: start });
+      }
+    } catch (e) {
+      console.error("ACR识别出错:", String(e.message || e).slice(0, 140));
+    } finally {
+      fs.unlink(chunkPath, () => {});
+    }
+  }
+  return hits;
+}
+
+function formatMusicCheck(hits) {
+  if (!hits.length) {
+    return "🎵 背景音乐版权检测：未识别到已知版权曲目（未命中不代表 100% 无风险，仅供参考）。";
+  }
+  const lines = hits.map((h) => `⚠️ [约${fmt(h.at)}起] 《${h.title}》- ${h.artists}${h.label ? `（${h.label}）` : ""}`);
+  return `🎵 背景音乐版权检测：识别到 ${hits.length} 处疑似版权音乐，建议替换或找红人确认授权：\n` + lines.join("\n");
+}
 
 // whisper 会把语音切成 1 秒一段，逐段翻会很"机翻"。先把碎片合并成句子级大块：
 // 遇到句末标点/明显停顿/块够长就断句——翻译更连贯，行数更少，也更快。
@@ -544,6 +638,14 @@ async function handleMessage(data) {
       try {
         await downloadMedia(mediaMsgId, fileKey, vid);
         await extractAudio(vid, aud);
+        const dur = await videoDuration(vid).catch(() => 0);
+        // 音乐版权识别跟转写并行跑（互不依赖，都是吃已抽好的音频），省时间。可用 .env 的 MUSIC_COPYRIGHT_CHECK=off 关掉
+        const musicCheckPromise = MUSIC_CHECK_ON
+          ? checkMusicCopyright(aud, dur).catch((e) => {
+              console.error("music check error:", String(e.message || e).slice(0, 140));
+              return null; // null=检测过程本身出错，不发消息；[]=正常检测完但没命中
+            })
+          : Promise.resolve(null);
         const tr = await withRetry(() => transcribe(aud), { label: "whisper" });
         const segs = tr.segments || [];
         if (tr.language) threadVideoLang.set(tkey, tr.language); // 记住红人语言，润色反馈时用
@@ -557,10 +659,15 @@ async function handleMessage(data) {
           await replyTo(msg.message_id, "这条视频没听出语音（可能是纯音乐/无人声），仅做画面审稿。");
         }
 
-        // 第 2 条：审稿清单（看画面帧+口播，较慢；best-effort）。可用 .env 的 REVIEW_CHECKLIST=off 关掉
+        // 第 2 条：音乐版权检测结果（上面已经在跑了，这里等它）
+        if (MUSIC_CHECK_ON) {
+          const hits = await musicCheckPromise;
+          if (hits !== null) await replyTo(msg.message_id, formatMusicCheck(hits));
+        }
+
+        // 第 3 条：审稿清单（看画面帧+口播，较慢；best-effort）。可用 .env 的 REVIEW_CHECKLIST=off 关掉
         if (CHECKLIST_ON) {
           try {
-            const dur = await videoDuration(vid).catch(() => 0);
             const frames = await extractFrames(vid, frameDir);
             if (frames.length) {
               const cl = await withRetry(() => reviewChecklist(zh, frames, dur), { label: "审稿" });

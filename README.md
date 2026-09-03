@@ -152,11 +152,12 @@ pm2 save
 
 和带教 bot **完全独立**，用**另一个**飞书自建应用，代码在 [`review-bot/`](review-bot/) 目录。
 
-**能做什么**：KOL 审稿群里 **@它 + 一条视频**（视频和 @ 同一条 / 回复视频再 @ / 同一话题里另发一条 @）→ 自动 **抽音频（ffmpeg）→ whisper 转写 → gpt-4o-mini 翻译** → 回一条带时间戳的中文翻译。
+**能做什么**：KOL 审稿群里 **@它 + 一条视频**（视频和 @ 同一条 / 回复视频再 @ / 同一话题里另发一条 @）→ 自动 **抽音频（ffmpeg）→ whisper 转写 → gpt-4o-mini 翻译** → 回一条带时间戳的中文翻译；同时切几段音频送 **ACRCloud** 识别背景音乐，命中已知版权曲目会额外提醒（热门/冷门、全球各国音乐都查）。
 
-**可选功能（`.env` 开关，默认开）**：
+**可选功能（`.env` 开关，默认开；ACRCloud 那项默认关，填了凭证才会开）**：
 - `FEEDBACK_POLISH=off` 关掉「把中文修改意见润色成可直接发红人的话」。
 - `REVIEW_CHECKLIST=off` 关掉「翻译后附一条 AI 审稿清单」（看画面帧判断 logo / 标题字幕 / 产品效果 / hook 时长等，⚠️ 仅供参考、以 TL 为准）。
+- `ACRCLOUD_HOST` / `ACRCLOUD_ACCESS_KEY` / `ACRCLOUD_ACCESS_SECRET` 三项都填了才会开启「背景音乐版权检测」；想临时关掉可设 `MUSIC_COPYRIGHT_CHECK=off`。去 [ACRCloud 控制台](https://console.acrcloud.com/) 建一个 Music 类型的 Audio Recognition Project 就能拿到这三个值。
 
 **AI 接口**：OpenAI 兼容，支持标准中转和 **Azure OpenAI**（URL 含 `azure.com` 时自动改用 `api-key` 请求头）。
 
