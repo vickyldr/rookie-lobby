@@ -89,19 +89,37 @@ const isRateLimit = (e) =>
   /\b429\b|rate.?limit|too many|频率|限流|qps/i.test(String(e?.message || e)) ||
   (e?.cause && e.cause !== e && isRateLimit(e.cause));
 const BUSY_MSG = "😥 同时使用的人太多啦，请等一分钟再 @我试一次~";
-// 下载阶段的具体失败原因只留在服务端日志里，群里/私聊统一给用户同一句提示。
-// 这样 YouTube、Google Drive、其他社媒链接（以及飞书文件资源）不会暴露不同的内部错误文案。
-const VIDEO_DOWNLOAD_ERROR_MSG =
-  "⚠️ 视频/链接下载失败，请检查视频文件是否超过 100MB，或链接是否可访问，然后重试。";
+// 下载阶段的具体失败原因只留在服务端日志里；视频文件和社媒链接分别给对应提示，不能混用。
+const VIDEO_TOO_LARGE_MSG =
+  "⚠️ 这个视频太大了，机器人下不下来。请把视频压缩到 100MB 以内后重发；若仍失败，请私聊机器人并 @王涓。";
+const VIDEO_FILE_ERROR_MSG =
+  "⚠️ 视频文件下载失败，请重试；若仍失败，请私聊机器人并 @王涓。";
+const SOCIAL_LINK_ERROR_MSG =
+  "⚠️ 社媒链接暂时下载失败，请 1 分钟后重试；如果仍失败，请直接发送视频文件，或私聊机器人并 @王涓。";
+const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
+class VideoTooLargeError extends Error {
+  constructor(size) {
+    super(`视频文件超过 100MB（${size} bytes）`);
+    this.name = "VideoTooLargeError";
+  }
+}
 class VideoDownloadError extends Error {
   constructor(cause) {
-    super("视频/链接下载失败", { cause });
+    super("视频文件下载失败", { cause });
     this.name = "VideoDownloadError";
+  }
+}
+class SocialLinkDownloadError extends Error {
+  constructor(cause) {
+    super("社媒链接下载失败", { cause });
+    this.name = "SocialLinkDownloadError";
   }
 }
 function publicVideoErrorMessage(error) {
   if (isRateLimit(error)) return BUSY_MSG;
-  if (error instanceof VideoDownloadError) return VIDEO_DOWNLOAD_ERROR_MSG;
+  if (error instanceof SocialLinkDownloadError) return SOCIAL_LINK_ERROR_MSG;
+  if (error instanceof VideoTooLargeError) return VIDEO_TOO_LARGE_MSG;
+  if (error instanceof VideoDownloadError) return VIDEO_FILE_ERROR_MSG;
   return "处理视频出错了：" + String(error?.message || error).slice(0, 160);
 }
 
@@ -189,7 +207,10 @@ async function downloadMedia(messageId, fileKey, destPath) {
     const res = await fetch(url, { headers: { authorization: `Bearer ${token}` } });
     if (!res.ok) throw new Error(`下载视频失败 ${res.status}: ${(await res.text()).slice(0, 120)}`);
     fs.writeFileSync(destPath, Buffer.from(await res.arrayBuffer()));
+    const size = fs.statSync(destPath).size;
+    if (size > MAX_VIDEO_BYTES) throw new VideoTooLargeError(size);
   } catch (e) {
+    if (e instanceof VideoTooLargeError) throw e;
     // 保留原始错误作为 cause，便于排查权限、链接失效、平台限制等具体原因；不把它直接发给用户。
     throw new VideoDownloadError(e);
   }
