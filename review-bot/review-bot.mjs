@@ -67,11 +67,22 @@ async function reply(chatId, text) {
 
 // 回复到"那条消息"上（普通引用回复）：平铺群不会硬开话题；话题群里回复也自然留在话题里
 async function replyTo(messageId, text) {
-  await client.im.message.reply({
+  return client.im.message.reply({
     path: { message_id: messageId },
     data: { msg_type: "text", content: JSON.stringify({ text }) },
   });
 }
+
+async function editMessage(messageId, text) {
+  if (!messageId) return false;
+  await client.im.message.update({
+    path: { message_id: messageId },
+    data: { msg_type: "text", content: JSON.stringify({ text }) },
+  });
+  return true;
+}
+
+const messageIdFromResult = (result) => result?.data?.message_id || result?.message_id || "";
 
 // 记住每个话题里"最初发视频的同学"，TL 给意见时好 @ 回他
 const threadVideoSender = new Map(); // threadKey -> { openId, ts }
@@ -93,10 +104,13 @@ const BUSY_MSG = "😥 同时使用的人太多啦，请等一分钟再 @我试�
 const VIDEO_TOO_LARGE_MSG =
   "⚠️ 这个视频太大了，机器人下不下来。请把视频压缩到 100MB 以内后重发；若仍失败，请私聊机器人并 @王涓。";
 const VIDEO_FILE_ERROR_MSG =
-  "⚠️ 视频文件下载失败，请重试；若仍失败，请私聊机器人并 @王涓。";
+  "⚠️ 视频下载失败，已自动重试 3 次；请稍后再试，如果仍失败，请私聊机器人并 @王涓。";
 const SOCIAL_LINK_ERROR_MSG =
   "⚠️ 社媒链接暂时下载失败，请 1 分钟后重试；如果仍失败，请直接发送视频文件，或私聊机器人并 @王涓。";
 const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
+const DOWNLOAD_RETRIES = 3;
+const DOWNLOAD_RETRY_INTERVAL_MS = 60 * 1000;
+const DOWNLOAD_RETRY_STATUS = "⚠️ 视频暂时下载失败，可能是网络或服务临时波动，重试中…";
 class VideoTooLargeError extends Error {
   constructor(size) {
     super(`视频文件超过 100MB（${size} bytes）`);
@@ -104,9 +118,10 @@ class VideoTooLargeError extends Error {
   }
 }
 class VideoDownloadError extends Error {
-  constructor(cause) {
+  constructor(cause, retryable = false) {
     super("视频文件下载失败", { cause });
     this.name = "VideoDownloadError";
+    this.retryable = retryable;
   }
 }
 class SocialLinkDownloadError extends Error {
@@ -116,10 +131,10 @@ class SocialLinkDownloadError extends Error {
   }
 }
 function publicVideoErrorMessage(error) {
-  if (isRateLimit(error)) return BUSY_MSG;
   if (error instanceof SocialLinkDownloadError) return SOCIAL_LINK_ERROR_MSG;
   if (error instanceof VideoTooLargeError) return VIDEO_TOO_LARGE_MSG;
   if (error instanceof VideoDownloadError) return VIDEO_FILE_ERROR_MSG;
+  if (isRateLimit(error)) return BUSY_MSG;
   return "处理视频出错了：" + String(error?.message || error).slice(0, 160);
 }
 
@@ -201,19 +216,47 @@ async function botOpenId() {
   return _botOpenId;
 }
 async function downloadMedia(messageId, fileKey, destPath) {
+  let phase = "auth";
   try {
     const token = await tenantToken();
+    phase = "request";
     const url = `${OPEN_BASE}/open-apis/im/v1/messages/${messageId}/resources/${fileKey}?type=file`;
     const res = await fetch(url, { headers: { authorization: `Bearer ${token}` } });
-    if (!res.ok) throw new Error(`下载视频失败 ${res.status}: ${(await res.text()).slice(0, 120)}`);
-    fs.writeFileSync(destPath, Buffer.from(await res.arrayBuffer()));
+    if (!res.ok) {
+      const err = new Error(`下载视频失败 ${res.status}: ${(await res.text()).slice(0, 120)}`);
+      err.status = res.status;
+      throw err;
+    }
+    phase = "body";
+    const body = Buffer.from(await res.arrayBuffer());
+    phase = "write";
+    fs.writeFileSync(destPath, body);
     const size = fs.statSync(destPath).size;
     if (size > MAX_VIDEO_BYTES) throw new VideoTooLargeError(size);
   } catch (e) {
     if (e instanceof VideoTooLargeError) throw e;
     // 保留原始错误作为 cause，便于排查权限、链接失效、平台限制等具体原因；不把它直接发给用户。
-    throw new VideoDownloadError(e);
+    const status = Number(e?.status);
+    const networkFailure = !status && phase !== "write" && !/tenant_access_token 失败/i.test(String(e?.message || e));
+    const retryable = networkFailure || status === 429 || status >= 500;
+    throw new VideoDownloadError(e, retryable);
   }
+}
+// 视频资源下载遇到网络波动、服务端临时异常或限流时自动重试；权限/资源不存在等明确失败不重复请求。
+async function downloadMediaWithRetry(messageId, fileKey, destPath, onRetryStatus) {
+  let last;
+  for (let attempt = 0; attempt <= DOWNLOAD_RETRIES; attempt++) {
+    try {
+      return await downloadMedia(messageId, fileKey, destPath);
+    } catch (e) {
+      last = e;
+      if (!(e instanceof VideoDownloadError) || !e.retryable || attempt === DOWNLOAD_RETRIES) throw e;
+      if (attempt === 0 && onRetryStatus) await onRetryStatus();
+      console.warn(`[retry] 视频下载临时失败，60s 后重试 (${attempt + 1}/${DOWNLOAD_RETRIES})`);
+      await sleep(DOWNLOAD_RETRY_INTERVAL_MS);
+    }
+  }
+  throw last;
 }
 // 拿某条消息的详情（用来读"被回复的那条"里的视频）
 async function getMessage(messageId) {
@@ -573,19 +616,27 @@ async function handleMessage(data) {
     if (videoSenderOpenId) threadVideoSender.set(tkey, { openId: videoSenderOpenId, ts: Date.now() });
     const ahead = videoQueueLen; // 前面还有几条在处理/排队
     videoQueueLen++;
-    await replyTo(
+    const ackResult = await replyTo(
       msg.message_id,
       ahead > 0
         ? `🎬 收到视频，前面还有 ${ahead} 条在处理，排队中，请稍等…`
         : "🎬 收到视频，正在转写+翻译，请稍等（视频越长越久）…"
     );
+    const ackMessageId = messageIdFromResult(ackResult);
     // 进串行队列：一次只处理一条，既不会打爆中转限流，也让排队有先后
     enqueue(async () => {
       const vid = path.join(os.tmpdir(), msg.message_id + ".mp4");
       const aud = path.join(os.tmpdir(), msg.message_id + ".wav");
       const frameDir = path.join(os.tmpdir(), msg.message_id + "_frames");
       try {
-        await downloadMedia(mediaMsgId, fileKey, vid);
+        await downloadMediaWithRetry(mediaMsgId, fileKey, vid, async () => {
+          if (!ackMessageId) return;
+          try {
+            await editMessage(ackMessageId, DOWNLOAD_RETRY_STATUS);
+          } catch (editError) {
+            console.error("编辑下载重试提示失败:", String(editError?.message || editError).slice(0, 140));
+          }
+        });
         await extractAudio(vid, aud);
         const tr = await withRetry(() => transcribe(aud), { label: "whisper" });
         const segs = tr.segments || [];
@@ -616,10 +667,18 @@ async function handleMessage(data) {
       } catch (e) {
         console.error("video error:", e);
         if (e instanceof VideoDownloadError && e.cause) console.error("video download detail:", e.cause);
-        await replyTo(
-          msg.message_id,
-          publicVideoErrorMessage(e)
-        );
+        const errorText = publicVideoErrorMessage(e);
+        const shouldEditAck = e instanceof VideoDownloadError || e instanceof VideoTooLargeError;
+        if (shouldEditAck && ackMessageId) {
+          try {
+            await editMessage(ackMessageId, errorText);
+          } catch (editError) {
+            console.error("编辑视频错误提示失败:", String(editError?.message || editError).slice(0, 140));
+            await replyTo(msg.message_id, errorText);
+          }
+        } else {
+          await replyTo(msg.message_id, errorText);
+        }
       } finally {
         videoQueueLen--;
         fs.unlink(vid, () => {});
