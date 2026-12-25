@@ -22,6 +22,7 @@ const {
   WHISPER_MODEL = "whisper-1",
   WHISPER_URL, // 不填就自动从 RELAY_URL 推出 /v1/audio/transcriptions
   TARGET_LANG = "中文", // 视频翻译成什么语言
+  YTDLP_BIN = "yt-dlp", // 社媒链接下载器；部署机需安装 yt-dlp
 } = process.env;
 
 if (!FEISHU_APP_ID || !FEISHU_APP_SECRET || !RELAY_URL || !RELAY_KEY) {
@@ -125,9 +126,10 @@ class VideoDownloadError extends Error {
   }
 }
 class SocialLinkDownloadError extends Error {
-  constructor(cause) {
+  constructor(cause, retryable = false) {
     super("社媒链接下载失败", { cause });
     this.name = "SocialLinkDownloadError";
+    this.retryable = retryable;
   }
 }
 function publicVideoErrorMessage(error) {
@@ -242,21 +244,64 @@ async function downloadMedia(messageId, fileKey, destPath) {
     throw new VideoDownloadError(e, retryable);
   }
 }
-// 视频资源下载遇到网络波动、服务端临时异常或限流时自动重试；权限/资源不存在等明确失败不重复请求。
-async function downloadMediaWithRetry(messageId, fileKey, destPath, onRetryStatus) {
+function socialDownloadRetryable(stderr, code) {
+  const s = String(stderr || "");
+  if (/captcha|sign in|login required|private|unsupported|not available|video unavailable|403|404/i.test(s)) return false;
+  return code === 429 || code >= 500 || /timed? ?out|timeout|temporar|network|connection (reset|closed)|econn|429|5\d\d/i.test(s);
+}
+
+// 用 yt-dlp 下载 YouTube、TikTok、Instagram、Facebook、X 等社媒链接。
+// yt-dlp 负责平台解析；下载后仍走和飞书视频完全相同的抽音频/转写/翻译流程。
+async function downloadSocialLink(url, destPath) {
+  return new Promise((resolve, reject) => {
+    const args = [
+      "--no-warnings",
+      "--no-progress",
+      "--no-playlist",
+      "--max-filesize",
+      "100M",
+      "-f",
+      "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+      "--merge-output-format",
+      "mp4",
+      "-o",
+      destPath,
+      url,
+    ];
+    const p = spawn(YTDLP_BIN, args);
+    let stderr = "";
+    p.stderr.on("data", (d) => (stderr += d));
+    p.on("error", (e) => reject(new SocialLinkDownloadError(e, !/enoent/i.test(String(e?.message || e)) )));
+    p.on("close", (code) => {
+      if (code === 0 && fs.existsSync(destPath)) return resolve();
+      const detail = new Error(`yt-dlp ${code ?? "启动失败"}: ${stderr.slice(-500)}`);
+      detail.status = /^\s*5\d\d\b/m.test(stderr) ? 500 : /429/.test(stderr) ? 429 : 0;
+      reject(new SocialLinkDownloadError(detail, socialDownloadRetryable(stderr, detail.status || code)));
+    });
+  });
+}
+
+// 下载遇到网络波动、服务端临时异常、限流或连接中断时自动重试；明确失败不重复请求。
+async function retryDownload(task, onRetryStatus, label) {
   let last;
   for (let attempt = 0; attempt <= DOWNLOAD_RETRIES; attempt++) {
     try {
-      return await downloadMedia(messageId, fileKey, destPath);
+      return await task();
     } catch (e) {
       last = e;
-      if (!(e instanceof VideoDownloadError) || !e.retryable || attempt === DOWNLOAD_RETRIES) throw e;
+      if (!(e instanceof VideoDownloadError || e instanceof SocialLinkDownloadError) || !e.retryable || attempt === DOWNLOAD_RETRIES) throw e;
       if (attempt === 0 && onRetryStatus) await onRetryStatus();
-      console.warn(`[retry] 视频下载临时失败，60s 后重试 (${attempt + 1}/${DOWNLOAD_RETRIES})`);
+      console.warn(`[retry] ${label}临时失败，60s 后重试 (${attempt + 1}/${DOWNLOAD_RETRIES})`);
       await sleep(DOWNLOAD_RETRY_INTERVAL_MS);
     }
   }
   throw last;
+}
+async function downloadMediaWithRetry(messageId, fileKey, destPath, onRetryStatus) {
+  return retryDownload(() => downloadMedia(messageId, fileKey, destPath), onRetryStatus, "视频下载");
+}
+async function downloadSocialLinkWithRetry(url, destPath, onRetryStatus) {
+  return retryDownload(() => downloadSocialLink(url, destPath), onRetryStatus, "社媒链接下载");
 }
 // 拿某条消息的详情（用来读"被回复的那条"里的视频）
 async function getMessage(messageId) {
@@ -552,6 +597,13 @@ function textFromPost(content) {
   return out.join(" ").replace(/@_user_\d+/g, " ").trim();
 }
 
+// 从文字或富文本 JSON 中取第一个外部视频链接。平台由 yt-dlp 判断，YouTube/Instagram/TikTok/Facebook/X 等都走同一条链路。
+function firstUrl(text, contentStr = "") {
+  const source = `${text || ""}\n${String(contentStr || "").replace(/\\\//g, "/")}`;
+  const match = source.match(/https?:\/\/[^\s<>"']+/i);
+  return match ? match[0].replace(/[),.;!?，。；！？]+$/g, "") : null;
+}
+
 async function handleMessage(data) {
   const msg = data?.message;
   if (!msg || !once(msg.message_id)) return;
@@ -574,6 +626,7 @@ async function handleMessage(data) {
 
   // 这条消息自带的视频
   const selfFileKey = fileKeyFromMessage(msg.message_type, msg.content);
+  const selfSocialUrl = firstUrl(text, msg.content);
 
   // 是否 @了机器人本人（不是 @了任意人）
   const botId = _botOpenId; // 启动时已取到
@@ -587,18 +640,19 @@ async function handleMessage(data) {
   // 「先 @、后发视频」：这条是视频、没 @机器人，但这个话题刚有同一个人 @机器人在等视频（90 秒内）→ 认下它
   const pend = pendingAt.get(tkey);
   const pendHit =
-    !!selfFileKey && !mentionsBot && pend && Date.now() < pend.expiresAt && pend.sender === senderOpenId;
+    !!(selfFileKey || selfSocialUrl) && !mentionsBot && pend && Date.now() < pend.expiresAt && pend.sender === senderOpenId;
 
   // 群里：既没 @机器人、也不是"在等的那条视频" → 忽略；私聊直接处理
   if (msg.chat_type === "group" && !mentionsBot && !pendHit) return;
   if (pendHit) pendingAt.delete(tkey); // 认下了，清掉等待
 
-  // 找视频：先看这条自带的；@了机器人但这条没视频没意见 → 往回找（回复/话题/群里最近的视频）
+  // 找视频：先看这条自带的/社媒链接；@了机器人但这条没视频没意见 → 往回找（回复/话题/群里最近的视频）
   let fileKey = selfFileKey;
+  let socialUrl = selfSocialUrl;
   let mediaMsgId = msg.message_id; // 视频所在消息的 id（下载资源要用它）
   let videoSenderOpenId = senderOpenId; // 默认记发 @ 的人
   // 关了润色时：@带的任何文字都不当反馈，只要能找到视频就翻（如"翻译一下这个视频"）
-  if (!fileKey && mentionsBot && (!POLISH_ON || !text)) {
+  if (!fileKey && !socialUrl && mentionsBot && (!POLISH_ON || !text)) {
     try {
       const src = await findRecentVideoMessage(msg);
       if (src) {
@@ -611,16 +665,17 @@ async function handleMessage(data) {
     }
   }
 
-  // 视频 → 转写 + 翻译，并记住这个话题里"发视频的同学"
-  if (fileKey) {
+  // 视频或社媒链接 → 下载 → 转写 + 翻译，并记住这个话题里"发视频的同学"
+  if (fileKey || socialUrl) {
     if (videoSenderOpenId) threadVideoSender.set(tkey, { openId: videoSenderOpenId, ts: Date.now() });
     const ahead = videoQueueLen; // 前面还有几条在处理/排队
     videoQueueLen++;
+    const sourceLabel = socialUrl && !fileKey ? "社媒链接" : "视频";
     const ackResult = await replyTo(
       msg.message_id,
       ahead > 0
-        ? `🎬 收到视频，前面还有 ${ahead} 条在处理，排队中，请稍等…`
-        : "🎬 收到视频，正在转写+翻译，请稍等（视频越长越久）…"
+        ? `🎬 收到${sourceLabel}，前面还有 ${ahead} 条在处理，排队中，请稍等…`
+        : `🎬 收到${sourceLabel}，正在下载并转写+翻译，请稍等（视频越长越久）…`
     );
     const ackMessageId = messageIdFromResult(ackResult);
     // 进串行队列：一次只处理一条，既不会打爆中转限流，也让排队有先后
@@ -629,14 +684,19 @@ async function handleMessage(data) {
       const aud = path.join(os.tmpdir(), msg.message_id + ".wav");
       const frameDir = path.join(os.tmpdir(), msg.message_id + "_frames");
       try {
-        await downloadMediaWithRetry(mediaMsgId, fileKey, vid, async () => {
+        const onDownloadRetry = async () => {
           if (!ackMessageId) return;
           try {
             await editMessage(ackMessageId, DOWNLOAD_RETRY_STATUS);
           } catch (editError) {
             console.error("编辑下载重试提示失败:", String(editError?.message || editError).slice(0, 140));
           }
-        });
+        };
+        if (fileKey) {
+          await downloadMediaWithRetry(mediaMsgId, fileKey, vid, onDownloadRetry);
+        } else {
+          await downloadSocialLinkWithRetry(socialUrl, vid, onDownloadRetry);
+        }
         await extractAudio(vid, aud);
         const tr = await withRetry(() => transcribe(aud), { label: "whisper" });
         const segs = tr.segments || [];
@@ -666,9 +726,12 @@ async function handleMessage(data) {
         }
       } catch (e) {
         console.error("video error:", e);
-        if (e instanceof VideoDownloadError && e.cause) console.error("video download detail:", e.cause);
+        if ((e instanceof VideoDownloadError || e instanceof SocialLinkDownloadError) && e.cause) {
+          console.error("download detail:", e.cause);
+        }
         const errorText = publicVideoErrorMessage(e);
-        const shouldEditAck = e instanceof VideoDownloadError || e instanceof VideoTooLargeError;
+        const shouldEditAck =
+          e instanceof VideoDownloadError || e instanceof VideoTooLargeError || e instanceof SocialLinkDownloadError;
         if (shouldEditAck && ackMessageId) {
           try {
             await editMessage(ackMessageId, errorText);

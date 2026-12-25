@@ -152,7 +152,7 @@ pm2 save
 
 和带教 bot **完全独立**，用**另一个**飞书自建应用，代码在 [`review-bot/`](review-bot/) 目录。
 
-**能做什么**：KOL 审稿群里 **@它 + 一条视频**（视频和 @ 同一条 / 回复视频再 @ / 同一话题里另发一条 @）→ 自动 **抽音频（ffmpeg）→ whisper 转写 → gpt-4o-mini 翻译** → 回一条带时间戳的中文翻译。
+**能做什么**：KOL 审稿群里 **@它 + 一条视频或社媒链接**（视频/链接和 @ 同一条，也支持先 @ 后发）→ 自动下载、**抽音频（ffmpeg）→ whisper 转写 → gpt-4o-mini 翻译** → 回一条带时间戳的中文翻译。社媒链接下载失败会统一提示，视频附件错误单独提示。
 
 **可选功能（`.env` 开关，默认开）**：
 - `FEEDBACK_POLISH=off` 关掉「把中文修改意见润色成可直接发红人的话」。
@@ -160,11 +160,14 @@ pm2 save
 
 **AI 接口**：OpenAI 兼容，支持标准中转和 **Azure OpenAI**（URL 含 `azure.com` 时自动改用 `api-key` 请求头）。
 
-**跑法**（VPS 需装 `ffmpeg`）：
+**跑法**（VPS 需装 `ffmpeg` 和 `yt-dlp`；社媒链接下载依赖 `yt-dlp`）：
 
 ```bash
 cd review-bot
 npm install
+python3 -m pip install -U yt-dlp   # 如果机器还没安装
+which ffmpeg      # 视频处理必需
+which yt-dlp      # 社媒链接处理必需
 cp .env.example .env    # 填另一个飞书应用凭证 + AI 接口，详见 review-bot/.env.example
 pm2 start review-bot.mjs --name review-bot
 ```
