@@ -92,7 +92,7 @@ const BUSY_MSG = "😥 同时使用的人太多啦，请等一分钟再 @我试�
 // 下载阶段的具体失败原因只留在服务端日志里，群里/私聊统一给用户同一句提示。
 // 这样 YouTube、Google Drive、其他社媒链接（以及飞书文件资源）不会暴露不同的内部错误文案。
 const VIDEO_DOWNLOAD_ERROR_MSG =
-  "⚠️ 视频/链接下载失败，请检查链接是否可访问、视频是否小于 100MB，然后重试。";
+  "⚠️ 视频/链接下载失败，请检查视频文件是否超过 100MB，或链接是否可访问，然后重试。";
 class VideoDownloadError extends Error {
   constructor(cause) {
     super("视频/链接下载失败", { cause });
