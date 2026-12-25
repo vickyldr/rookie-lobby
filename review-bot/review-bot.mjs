@@ -85,8 +85,25 @@ const threadKeyOf = (msg) => msg.thread_id || msg.root_id || msg.parent_id || ms
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 class RateLimitError extends Error {}
 const isRateLimit = (e) =>
-  e instanceof RateLimitError || /\b429\b|rate.?limit|too many|频率|限流|qps/i.test(String(e?.message || e));
+  e instanceof RateLimitError ||
+  /\b429\b|rate.?limit|too many|频率|限流|qps/i.test(String(e?.message || e)) ||
+  (e?.cause && e.cause !== e && isRateLimit(e.cause));
 const BUSY_MSG = "😥 同时使用的人太多啦，请等一分钟再 @我试一次~";
+// 下载阶段的具体失败原因只留在服务端日志里，群里/私聊统一给用户同一句提示。
+// 这样 YouTube、Google Drive、其他社媒链接（以及飞书文件资源）不会暴露不同的内部错误文案。
+const VIDEO_DOWNLOAD_ERROR_MSG =
+  "⚠️ 视频/链接下载失败，请检查链接是否可访问、视频是否小于 100MB，然后重试。";
+class VideoDownloadError extends Error {
+  constructor(cause) {
+    super("视频/链接下载失败", { cause });
+    this.name = "VideoDownloadError";
+  }
+}
+function publicVideoErrorMessage(error) {
+  if (isRateLimit(error)) return BUSY_MSG;
+  if (error instanceof VideoDownloadError) return VIDEO_DOWNLOAD_ERROR_MSG;
+  return "处理视频出错了：" + String(error?.message || error).slice(0, 160);
+}
 
 // 被中转限流(429)就自动等一会儿重试；等了几轮还不行就抛出，让上层回一句友好提示。
 // 6s→12s→18s 共约 36s，配合"请等一分钟"的提示，正好覆盖一分钟的限流窗口。
@@ -166,11 +183,16 @@ async function botOpenId() {
   return _botOpenId;
 }
 async function downloadMedia(messageId, fileKey, destPath) {
-  const token = await tenantToken();
-  const url = `${OPEN_BASE}/open-apis/im/v1/messages/${messageId}/resources/${fileKey}?type=file`;
-  const res = await fetch(url, { headers: { authorization: `Bearer ${token}` } });
-  if (!res.ok) throw new Error(`下载视频失败 ${res.status}: ${(await res.text()).slice(0, 120)}`);
-  fs.writeFileSync(destPath, Buffer.from(await res.arrayBuffer()));
+  try {
+    const token = await tenantToken();
+    const url = `${OPEN_BASE}/open-apis/im/v1/messages/${messageId}/resources/${fileKey}?type=file`;
+    const res = await fetch(url, { headers: { authorization: `Bearer ${token}` } });
+    if (!res.ok) throw new Error(`下载视频失败 ${res.status}: ${(await res.text()).slice(0, 120)}`);
+    fs.writeFileSync(destPath, Buffer.from(await res.arrayBuffer()));
+  } catch (e) {
+    // 保留原始错误作为 cause，便于排查权限、链接失效、平台限制等具体原因；不把它直接发给用户。
+    throw new VideoDownloadError(e);
+  }
 }
 // 拿某条消息的详情（用来读"被回复的那条"里的视频）
 async function getMessage(messageId) {
@@ -572,9 +594,10 @@ async function handleMessage(data) {
         }
       } catch (e) {
         console.error("video error:", e);
+        if (e instanceof VideoDownloadError && e.cause) console.error("video download detail:", e.cause);
         await replyTo(
           msg.message_id,
-          isRateLimit(e) ? BUSY_MSG : "处理视频出错了：" + String(e.message || e).slice(0, 160)
+          publicVideoErrorMessage(e)
         );
       } finally {
         videoQueueLen--;
