@@ -336,6 +336,39 @@ async function listChatMessages(chatId) {
   if (!res.ok) throw new Error(`列群消息失败 ${res.status}: ` + JSON.stringify(j).slice(0, 120));
   return j?.data?.items || [];
 }
+
+// 外部群的事件里，@机器人的 id 偶尔是 open_id，偶尔是 app_id。
+// 两种都保留，避免界面上已经 @ 到机器人，但事件被当成普通群消息忽略。
+function mentionIds(mention) {
+  const id = mention?.id;
+  return [
+    id?.open_id,
+    id?.app_id,
+    id?.user_id,
+    mention?.open_id,
+    mention?.app_id,
+    typeof id === "string" ? id : "",
+  ].filter(Boolean);
+}
+
+function isBotMention(mention) {
+  const ids = mentionIds(mention);
+  return ids.includes(_botOpenId) || ids.includes(FEISHU_APP_ID);
+}
+
+async function threadIdsForMessage(msg) {
+  const ids = new Set();
+  for (const value of [msg.thread_id, msg.root_id, msg.parent_id]) {
+    if (typeof value === "string" && value.startsWith("omt_")) ids.add(value);
+  }
+  // 某些事件只给 om_ 消息 id。取消息详情后，可以从详情里的 thread_id 继续查话题。
+  for (const value of [msg.thread_id, msg.root_id, msg.parent_id]) {
+    if (typeof value !== "string" || !value.startsWith("om_")) continue;
+    const item = await getMessage(value).catch(() => null);
+    if (item?.thread_id?.startsWith("omt_")) ids.add(item.thread_id);
+  }
+  return [...ids];
+}
 // 找"这次 @ 想翻译的视频"：① 被回复的那条 → ② 话题里最近的视频 → ③ 话题根 → ④ 平铺群里最近的视频
 async function findRecentVideoMessage(msg) {
   console.log(
@@ -348,12 +381,13 @@ async function findRecentVideoMessage(msg) {
     });
     if (p && fileKeyFromMessage(p.msg_type, p.body?.content)) return console.log("[find] 命中 parent"), p;
   }
-  if (msg.thread_id) {
-    const items = await listThreadMessages(msg.thread_id).catch((e) => {
+  const threadIds = await threadIdsForMessage(msg);
+  for (const threadId of threadIds) {
+    const items = await listThreadMessages(threadId).catch((e) => {
       console.log("[find] thread 列表失败:", String(e.message || e).slice(0, 100));
       return [];
     });
-    console.log(`[find] thread 列到 ${items.length} 条`);
+    console.log(`[find] thread ${threadId} 列到 ${items.length} 条`);
     const vids = items.filter((m) => m.message_id !== msg.message_id && fileKeyFromMessage(m.msg_type, m.body?.content));
     if (vids.length) return console.log("[find] 命中 thread 视频"), vids[vids.length - 1];
   }
@@ -632,10 +666,7 @@ async function handleMessage(data) {
   const botId = _botOpenId; // 启动时已取到
   const mentionsBot =
     Array.isArray(msg.mentions) &&
-    msg.mentions.some((m) => {
-      const oid = m?.id?.open_id || (typeof m?.id === "string" ? m.id : "");
-      return botId ? oid === botId : true; // 万一没取到 botId，退回"有@就算"，避免完全不响应
-    });
+    msg.mentions.some((m) => (botId ? isBotMention(m) : true)); // 启动时还没取到身份，退回"有@就算"
 
   // 「先 @、后发视频」：这条是视频、没 @机器人，但这个话题刚有同一个人 @机器人在等视频（90 秒内）→ 认下它
   const pend = pendingAt.get(tkey);
@@ -764,6 +795,16 @@ async function handleMessage(data) {
       console.error("polish error:", e);
       await replyTo(msg.message_id, isRateLimit(e) ? BUSY_MSG : "润色出错了，稍后再试。");
     }
+    return;
+  }
+
+  // @机器人但没有附带视频，也没有在话题里找到视频时，不能静默无响应。
+  if (mentionsBot && !fileKey && !socialUrl && !text) {
+    await replyTo(
+      msg.message_id,
+      "⚠️ 收到艾特了，但没有找到这个话题里的视频。请把视频和 @审稿翻译助手 放在同一条消息里，或回复视频消息后再试。"
+    );
+    pendingAt.set(tkey, { sender: senderOpenId, expiresAt: Date.now() + 90 * 1000 });
     return;
   }
 
